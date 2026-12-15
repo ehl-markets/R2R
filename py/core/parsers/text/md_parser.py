@@ -36,4 +36,16 @@ class MDParser(AsyncParser[str | bytes]):
             data = data.decode("utf-8")
         html = self.markdown.markdown(data)
         soup = BeautifulSoup(html, "html.parser")
+        for image in soup.find_all("img"):
+            src = image.get("src")
+            alt = image.get("alt")
+            if src:
+                image_text = (
+                    f"[Image: {alt}] ({src})" if alt else f"[Image] ({src})"
+                )
+                image.replace_with(image_text)
+            elif alt:
+                image.replace_with(f"[Image: {alt}]")
+            else:
+                image.decompose()
         yield soup.get_text()
