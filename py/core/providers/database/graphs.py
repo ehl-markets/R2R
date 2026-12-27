@@ -1874,36 +1874,56 @@ class PostgresGraphsHandler(Handler):
     async def add_documents(self, id: UUID, document_ids: list[UUID]) -> bool:
         """Add documents to the graph by copying their entities and
         relationships."""
-        # Copy entities from document_entity to graphs_entities
-        ENTITY_COPY_QUERY = f"""
-            INSERT INTO {self._get_table_name("graphs_entities")} (
-                name, category, description, parent_id, description_embedding,
-                chunk_ids, metadata
+        # Copy entities and relationships in a single statement so that
+        # relationship endpoints can be remapped to the copied entities.
+        # Graph entities get fresh IDs (rather than reusing the document
+        # entity IDs) so the same document can be pulled into more than
+        # one graph without primary-key conflicts; the MATERIALIZED CTE
+        # guarantees each generated ID is computed once and shared by the
+        # entity insert and both relationship joins. Endpoints whose
+        # entity was not copied (e.g. it belongs to a document that is
+        # not being added) become NULL instead of pointing at a
+        # document-layer entity that does not exist in this graph.
+        COPY_QUERY = f"""
+            WITH source_entities AS MATERIALIZED (
+                SELECT
+                    id AS source_id,
+                    uuid_generate_v4() AS id,
+                    name, category, description, description_embedding,
+                    chunk_ids, metadata
+                FROM {self._get_table_name("documents_entities")}
+                WHERE parent_id = ANY($2)
+            ),
+            copied_entities AS (
+                INSERT INTO {self._get_table_name("graphs_entities")} (
+                    id, name, category, description, parent_id,
+                    description_embedding, chunk_ids, metadata
+                )
+                SELECT
+                    id, name, category, description, $1,
+                    description_embedding, chunk_ids, metadata
+                FROM source_entities
+                RETURNING id
             )
-            SELECT
-                name, category, description, $1, description_embedding,
-                chunk_ids, metadata
-            FROM {self._get_table_name("documents_entities")}
-            WHERE parent_id = ANY($2)
-        """
-        await self.connection_manager.execute_query(
-            ENTITY_COPY_QUERY, [id, document_ids]
-        )
-
-        # Copy relationships from documents_relationships to graphs_relationships
-        RELATIONSHIP_COPY_QUERY = f"""
             INSERT INTO {self._get_table_name("graphs_relationships")} (
                 subject, predicate, object, description, subject_id, object_id,
                 weight, chunk_ids, parent_id, metadata, description_embedding
             )
-            SELECT
-                subject, predicate, object, description, subject_id, object_id,
-                weight, chunk_ids, $1, metadata, description_embedding
-            FROM {self._get_table_name("documents_relationships")}
-            WHERE parent_id = ANY($2)
+                SELECT
+                    relationship.subject, relationship.predicate,
+                    relationship.object, relationship.description,
+                    subject_entity.id, object_entity.id,
+                    relationship.weight, relationship.chunk_ids, $1,
+                    relationship.metadata, relationship.description_embedding
+                FROM {self._get_table_name("documents_relationships")} relationship
+                LEFT JOIN source_entities subject_entity
+                    ON subject_entity.source_id = relationship.subject_id
+                LEFT JOIN source_entities object_entity
+                    ON object_entity.source_id = relationship.object_id
+                WHERE relationship.parent_id = ANY($2)
         """
         await self.connection_manager.execute_query(
-            RELATIONSHIP_COPY_QUERY, [id, document_ids]
+            COPY_QUERY, [id, document_ids]
         )
 
         # Add document_ids to the graph

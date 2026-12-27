@@ -556,3 +556,70 @@ async def test_filter_by_collection_ids_in_entities(graphs_handler):
 #         DELETE FROM "{graphs_handler.project_name}"."graphs_entities" WHERE id = $1
 #     """
 #     await graphs_handler.connection_manager.execute_query(delete_sql, [row_id])
+
+
+@pytest.mark.asyncio
+async def test_add_documents_remaps_relationship_entity_ids(graphs_handler):
+    """Relationships copied into a graph must reference the copied graph
+    entities, not the original document-layer entity IDs (#2289)."""
+    document_id = uuid.uuid4()
+    await graphs_handler.connection_manager.execute_query(
+        f'INSERT INTO "{graphs_handler.project_name}"."documents" (id) '
+        "VALUES ($1)",
+        [document_id],
+    )
+
+    subject = await graphs_handler.entities.create(
+        parent_id=document_id,
+        store_type=StoreType.DOCUMENTS,
+        name="Subject",
+        category="Person",
+    )
+    obj = await graphs_handler.entities.create(
+        parent_id=document_id,
+        store_type=StoreType.DOCUMENTS,
+        name="Object",
+        category="Place",
+    )
+    await graphs_handler.relationships.create(
+        subject="Subject",
+        subject_id=subject.id,
+        predicate="lives_in",
+        object="Object",
+        object_id=obj.id,
+        parent_id=document_id,
+        store_type=StoreType.DOCUMENTS,
+    )
+
+    # Pull the same document into two graphs: graph entities are
+    # graph-scoped copies, so this must not raise a PK conflict.
+    for _ in range(2):
+        graph_resp = await graphs_handler.create(
+            collection_id=uuid.uuid4(), name="PullGraph"
+        )
+        graph_id = graph_resp.id
+
+        assert await graphs_handler.add_documents(
+            id=graph_id, document_ids=[document_id]
+        )
+
+        entities, entity_count = await graphs_handler.get_entities(
+            parent_id=graph_id, offset=0, limit=10
+        )
+        assert entity_count == 2
+        graph_entity_ids = {entity.name: entity.id for entity in entities}
+        # Copied entities get fresh IDs, distinct from the document layer.
+        assert graph_entity_ids["Subject"] != subject.id
+        assert graph_entity_ids["Object"] != obj.id
+
+        # get_relationships does not select subject_id/object_id, so read
+        # the copied row directly.
+        rows = await graphs_handler.connection_manager.fetch_query(
+            f'SELECT subject_id, object_id '
+            f'FROM "{graphs_handler.project_name}"."graphs_relationships" '
+            "WHERE parent_id = $1",
+            [graph_id],
+        )
+        assert len(rows) == 1
+        assert rows[0]["subject_id"] == graph_entity_ids["Subject"]
+        assert rows[0]["object_id"] == graph_entity_ids["Object"]
